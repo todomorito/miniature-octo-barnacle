@@ -1,0 +1,98 @@
+name: Zelva Daily Shorts Factory (2 Videos @ 2:00 PM)
+
+on:
+  schedule:
+    - cron: '30 8 * * *'  # 2:00 PM IST (Asia/Kolkata, UTC+5:30). Change to '0 14 * * *' for 2:00 PM UTC.
+  workflow_dispatch:
+    inputs:
+      custom_topic_1:
+        description: "Optional: force the topic of video 1 (leave empty for random)"
+        type: string
+        default: ""
+      custom_topic_2:
+        description: "Optional: force the topic of video 2 (leave empty for random)"
+        type: string
+        default: ""
+      dry_run_skip_release:
+        description: "Skip the GitHub Release step (artifacts are still uploaded)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zelva-daily-shorts
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Two 30fps software-WebGL (SwiftShader) renders take far longer than the original 55 min estimate.
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set run date
+        run: echo "RUN_DATE=$(date -u +%F)" >> "$GITHUB_ENV"
+
+      - name: Install system multimedia dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation libgl1 libegl1 libgles2 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || sudo apt-get install -y libasound2
+
+      - name: Install Python dependencies
+        run: pip install --upgrade pip && pip install google-genai requests pillow numpy scipy playwright pydantic edge-tts
+
+      - name: Install Playwright Chromium
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run daily 2-video pipeline
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CUSTOM_TOPIC_1: ${{ github.event.inputs.custom_topic_1 || '' }}
+          CUSTOM_TOPIC_2: ${{ github.event.inputs.custom_topic_2 || '' }}
+          # Model chain tried in order; override with a repo variable if the names change.
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS || 'gemini-4-carbon,gemini-4-neon,gemini-4-hydrogen,gemini-3.8-flash,gemini-2.5-flash' }}
+        run: python pipeline.py --count 2 --output-dir ./dist
+
+      - name: Verify release artifacts exist
+        if: always()
+        run: |
+          ls -la dist || true
+          test -s dist/seo.txt || { echo "::error::dist/seo.txt missing"; exit 1; }
+          n=$(find dist -maxdepth 1 -name '*.mp4' -size +1M | wc -l)
+          if [ "$n" -ne 2 ]; then echo "::error::expected exactly 2 mp4 files > 1MB, found $n"; exit 1; fi
+
+      - name: Create daily GitHub Release
+        if: ${{ success() && github.event.inputs.dry_run_skip_release != 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zelva-daily-${{ env.RUN_DATE }}-r${{ github.run_number }}
+          name: Zelva Daily Shorts — ${{ env.RUN_DATE }} (2 Videos + SEO)
+          body_path: dist/release_summary.md
+          files: |
+            dist/*.mp4
+            dist/seo.txt
+
+      - name: Upload workflow artifacts (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zelva-daily-${{ env.RUN_DATE }}-r${{ github.run_number }}
+          path: |
+            dist/*.mp4
+            dist/seo.txt
+            dist/release_summary.md
+          retention-days: 7
+          if-no-files-found: warn
